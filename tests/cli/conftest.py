@@ -16,7 +16,7 @@ import sys
 import pytest
 from typer.testing import CliRunner
 
-import transformers.cli.transformers
+from transformers_cli.run import app
 
 
 @pytest.fixture
@@ -33,7 +33,7 @@ def cli():
         sys.stdout.close = _noop
         sys.stderr.close = _noop
         try:
-            return runner.invoke(transformers.cli.transformers.app, list(args), catch_exceptions=False)
+            return runner.invoke(app, list(args), catch_exceptions=False)
         finally:
             sys.stdout.close = old_out_close
             sys.stderr.close = old_err_close
