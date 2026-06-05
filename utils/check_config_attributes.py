@@ -134,6 +134,21 @@ SPECIAL_CASES_TO_ALLOW = {
     ],
     "EsmFoldConfig": ["esm_ablate_pairwise", "esm_ablate_sequence", "esm_input_dropout", "esm_type"],
     "TrunkConfig": ["cpu_grad_checkpoint", "layer_drop"],
+    # type: architecture-variant marker (validated, "release"-only), read in
+    # __post_init__ which the checker can't scan.
+    "ESMFold2Config": ["type"],
+    # ESMFold2 sub-configs: their fields are threaded into submodules as explicit
+    # dims (e.g. ESMFold2AtomEncoder(d_atom=cfg.inputs.atom_encoder.d_atom, ...)),
+    # never read as `config.<attr>`, so the checker's heuristic can't trace them.
+    "AtomAttentionConfig": True,
+    "ConfidenceHeadConfig": True,
+    "DiffusionModuleConfig": True,
+    "DiffusionStructureHeadConfig": True,
+    "FoldingTrunkConfig": True,
+    "InputsEmbedderConfig": True,
+    "LMEncoderConfig": True,
+    "MSAEncoderConfig": True,
+    "ParcaeConfig": True,
     "SeamlessM4TConfig": True,
     "SeamlessM4Tv2Config": True,
     "ConditionalDetrConfig": True,
