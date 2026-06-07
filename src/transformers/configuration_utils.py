@@ -30,6 +30,12 @@ from typing_extensions import dataclass_transform
 from . import __version__
 from .dynamic_module_utils import custom_object_save
 from .generation.configuration_utils import GenerationConfig
+from .heterogeneity import (
+    apply_heterogeneous_config,
+    get_per_layer_config,
+    heterogeneous_to_dict_helper,
+    validate_global_per_layer_attribute_access,
+)
 from .modeling_gguf_pytorch_utils import load_gguf_checkpoint
 from .modeling_rope_utils import RotaryEmbeddingConfigMixin
 from .utils import (
@@ -185,6 +191,8 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin):
             the feed forward layer is not chunked. A chunk size of n means that the feed forward layer processes `n` <
             sequence_length embeddings at a time. For more information on feed forward chunking, see [How does Feed
             Forward Chunking work?](../glossary.html#feed-forward-chunking).
+        per_layer_config (`dict[int | str, dict[str, Any]]`, *optional*):
+            A sparse mapping from layer indices to configuration attribute overrides. Each key is a layer index, and each value contains the attributes that differ from the global config for that layer.
 
         > Parameters for fine-tuning tasks
 
@@ -299,6 +307,10 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin):
 
         # Additional attributes without default values
         for key, value in kwargs.items():
+            # Needs to be handled after all other attributes are set
+            if key == "per_layer_config":
+                continue
+
             # Check this to avoid deserializing problematic fields from hub configs - they should use the public field
             if key not in ("_attn_implementation_internal", "_experts_implementation_internal"):
                 try:
@@ -306,6 +318,10 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin):
                 except AttributeError as err:
                     logger.error(f"Can't set {key} with value {value} for {self}")
                     raise err
+
+        per_layer_config = kwargs.pop("per_layer_config", None)
+        if per_layer_config is not None:
+            self.per_layer_config = per_layer_config
 
     def __init_subclass__(cls, *args, **kwargs):
         super().__init_subclass__(*args, **kwargs)
@@ -431,6 +447,26 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin):
     def __getattribute__(self, key):
         if key != "attribute_map" and key in super().__getattribute__("attribute_map"):
             key = super().__getattribute__("attribute_map")[key]
+
+        # In heterogeneous configs, per-layer attributes are ambiguous on the global config.
+        # Callers must read them from a concrete layer unless they explicitly opt into the global value.
+        try:
+            heterogeneity_spec = super().__getattribute__("_heterogeneity_spec")
+        except AttributeError:
+            pass
+        else:
+            try:
+                allow_global_per_layer_attribute_access = super().__getattribute__(
+                    "allow_global_per_layer_attribute_access"
+                )
+            except AttributeError:
+                allow_global_per_layer_attribute_access = False
+            if key == "allow_global_per_layer_attribute_access":
+                return allow_global_per_layer_attribute_access
+            validate_global_per_layer_attribute_access(
+                key, heterogeneity_spec, allow_global_per_layer_attribute_access
+            )
+
         return super().__getattribute__(key)
 
     def validate_output_attentions(self):
@@ -839,6 +875,9 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin):
                 elif value != "auto":
                     config_dict[key] = value
 
+        if "per_layer_config" in kwargs:
+            config_dict["per_layer_config"] = kwargs.pop("per_layer_config")
+
         config = cls(**config_dict)
 
         for key, value in kwargs.items():
@@ -942,7 +981,13 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin):
         return f"{self.__class__.__name__} {self.to_json_string()}"
 
     def __iter__(self):
-        yield from self.__dict__
+        for key in self.__dict__:
+            if self.is_heterogeneous:
+                # Per-layer attributes intentionally raise on direct access and should not be exposed by iteration,
+                # unless `allow_global_per_layer_attribute_access` is True
+                if not self.allow_global_per_layer_attribute_access and key in self.per_layer_attributes:
+                    continue
+            yield key
 
     def to_diff_dict(self) -> dict[str, Any]:
         """
@@ -1001,6 +1046,9 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin):
             )
         self.dict_dtype_to_str(serializable_config_dict)
 
+        if self.is_heterogeneous:
+            heterogeneous_to_dict_helper(self, serializable_config_dict)
+
         return serializable_config_dict
 
     def to_dict(self) -> dict[str, Any]:
@@ -1047,6 +1095,9 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin):
                 else self.quantization_config
             )
         self.dict_dtype_to_str(output)
+
+        if self.is_heterogeneous:
+            heterogeneous_to_dict_helper(self, output)
 
         return output
 
@@ -1290,6 +1341,30 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin):
                     setattr(config_to_return, new_key, value)
 
         return config_to_return
+
+    @property
+    def is_heterogeneous(self) -> bool:
+        return hasattr(self, "_heterogeneity_spec")
+
+    @property
+    def per_layer_config(self) -> Sequence["PreTrainedConfig"] | None:
+        if not self.is_heterogeneous:
+            return None
+        return get_per_layer_config(self)
+
+    @per_layer_config.setter
+    def per_layer_config(self, per_layer_config: dict[int | str, dict[str, Any]] | None) -> None:
+        if per_layer_config is None:
+            delattr(self, "_heterogeneity_spec")
+            return
+
+        apply_heterogeneous_config(self, per_layer_config)
+
+    @property
+    def per_layer_attributes(self) -> set[str] | None:
+        if not self.is_heterogeneous:
+            return None
+        return self._heterogeneity_spec.per_layer_attributes
 
 
 def get_configuration_file(configuration_files: list[str]) -> str:
