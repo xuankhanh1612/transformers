@@ -49,7 +49,7 @@ pip install -e .
 
 Search using the compressed-tensors [tag](https://huggingface.co/models?other=compressed-tensors) to find a compatible model on the Hugging Face Hub.
 
-Only models that have already been quantized can be loaded at the moment, and once a model is loaded, it cannot be saved. To quantize a model into the compressed-tensors format, see [llm-compressor](https://github.com/vllm-project/llm-compressor). Alternatively, models can be created independently and serizlied with a compressed-tensors config.
+Pre-quantized models can be loaded directly, or BF16 models can be quantized to FP8 on-the-fly during loading (see [Online FP8 quantization](#online-fp8-quantization)). To quantize a model into the compressed-tensors format, see [llm-compressor](https://github.com/vllm-project/llm-compressor). Alternatively, models can be created independently and serialized with a compressed-tensors config.
 
 ```python
 from transformers import AutoModelForCausalLM
@@ -60,6 +60,66 @@ ct_model = AutoModelForCausalLM.from_pretrained("nm-testing/Meta-Llama-3.1-8B-In
 mem_params = sum([param.nelement()*param.element_size() for param in ct_model.parameters()])
 print(f"{mem_params/2**30:.4f} GB")
 # 8.4575 GB
+```
+
+## FP8 kernel acceleration
+
+Transformers automatically uses hardware-accelerated FP8 matmul kernels (`torch._scaled_mm`) when you load an FP8 compressed-tensors model on a supported GPU, instead of dequantizing weights back to BF16. Keeping weights in FP8 throughout inference lowers memory usage and speeds up computation.
+
+
+| Device | Kernel | Notes |
+|--------|--------|-------|
+| Intel XPU | `torch._scaled_mm` | All XPU devices with FP8 support |
+| NVIDIA CUDA (SM89+) | `torch._scaled_mm` | Ada Lovelace (L4, L40), Hopper (H100), Blackwell and newer |
+| CPU / CUDA SM80 (A100) | Fallback | Dequantizes to BF16, uses standard matmul |
+
+The FP8 kernel path supports these quantization layouts.
+
+| Strategy | Example model |
+|----------|---------------|
+| Per-channel dynamic | [RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic](https://huggingface.co/RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic) |
+| Per-tensor static | [RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8](https://huggingface.co/RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8) |
+
+### Loading a pre-quantized FP8 model
+
+Transformers activates the FP8 kernel path automatically when the model's config specifies FP8 quantization and a supported GPU is available.
+
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+model = AutoModelForCausalLM.from_pretrained(
+    "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",
+    device_map="auto",
+)
+tokenizer = AutoTokenizer.from_pretrained("RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic")
+inputs = tokenizer("Hello, how are you?", return_tensors="pt").to(model.device)
+outputs = model.generate(**inputs, max_new_tokens=20)
+print(tokenizer.decode(outputs[0], skip_special_tokens=True))
+```
+
+### Online FP8 quantization
+
+Quantize a BF16 model to FP8 during loading by passing a [`CompressedTensorsConfig`] with an FP8 quantization scheme.
+
+```python
+from transformers import AutoModelForCausalLM, CompressedTensorsConfig
+from compressed_tensors.quantization import QuantizationScheme, QuantizationArgs, QuantizationType, QuantizationStrategy
+
+ct_config = CompressedTensorsConfig(
+    config_groups={
+        "group_0": QuantizationScheme(
+            weights=QuantizationArgs(
+                num_bits=8, type=QuantizationType.FLOAT, strategy=QuantizationStrategy.CHANNEL,
+            ),
+        ),
+    },
+    run_compressed=True,
+)
+model = AutoModelForCausalLM.from_pretrained(
+    "Qwen/Qwen2.5-7B-Instruct",
+    quantization_config=ct_config,
+    device_map="auto",
+)
 ```
 
 ## Model checkpoint
