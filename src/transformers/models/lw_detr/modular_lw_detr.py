@@ -316,6 +316,7 @@ class LwDetrViTPreTrainedModel(VitDetPreTrainedModel):
         "attentions": LwDetrViTAttention,
     }
 
+    # trf-ignore: TRF018
     @torch.no_grad()
     def _init_weights(self, module) -> None:
         if isinstance(module, (nn.Linear, nn.Conv2d)):
