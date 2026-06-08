@@ -144,7 +144,7 @@ conversation = [
 inputs = processor.apply_chat_template(conversation, num_frames=8, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt").to(model.device)
 
 out = model.generate(**inputs, max_new_tokens=60)
-processor.batch_decode(out, skip_special_tokens=True, clean_up_tokenization_spaces=True)
+print(processor.batch_decode(out, skip_special_tokens=True, clean_up_tokenization_spaces=True))
 ```
 
 ### Mixed Media Mode
@@ -235,7 +235,7 @@ To load and run a model using Flash Attention-2, simply add `attn_implementation
 from transformers import LlavaNextVideoForConditionalGeneration
 
 model = LlavaNextVideoForConditionalGeneration.from_pretrained(
-    "llava-hf/LLaVA-NeXT-Video-7B-hf", , 
+    "llava-hf/LLaVA-NeXT-Video-7B-hf",
     attn_implementation="flash_attention_2",
 ).to(0, device_map="auto")
 ```
