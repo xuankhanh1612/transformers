@@ -89,80 +89,110 @@ try:
             "cuda": LayerRepository(
                 repo_id="kernels-community/deformable-detr",
                 layer_name="MultiScaleDeformableAttention",
+                version=1,
             )
         },
-        "Llama4TextMoe": {
+        # NOTE: No longer maintained
+        # "Llama4TextMoe": {
+        #    "cuda": LayerRepository(
+        #        repo_id="kernels-community/moe",
+        #        layer_name="Llama4TextMoe",
+        #        version=1,
+        #    )
+        # },
+        "SwiGLUMLP": {
             "cuda": LayerRepository(
-                repo_id="kernels-community/moe",
-                layer_name="Llama4TextMoe",
-            )
+                repo_id="kernels-community/liger-kernels",
+                layer_name="LigerSwiGLUMLP",
+                version=1,
+            ),
         },
+        # TODO: liger version will change
         "RMSNorm": {
+            # NOTE: Not torch.compile friendly for unknown reasons
             "cuda": {
-                Mode.INFERENCE: LayerRepository(
-                    repo_id="kernels-community/liger_kernels",
+                Mode.TRAINING: LayerRepository(
+                    repo_id="kernels-community/liger-kernels",
                     layer_name="LigerRMSNorm",
-                    # revision="pure-layer-test",
+                    version=1,
+                ),
+                Mode.INFERENCE: LayerRepository(
+                    repo_id="kernels-community/liger-kernels",
+                    layer_name="LigerRMSNorm",
+                    version=1,
                 ),
             },
             "rocm": {
-                Mode.INFERENCE: LayerRepository(
-                    repo_id="kernels-community/liger_kernels",
+                Mode.TRAINING: LayerRepository(
+                    repo_id="kernels-community/liger-kernels",
                     layer_name="LigerRMSNorm",
-                )
+                    version=1,
+                ),
+                Mode.INFERENCE: LayerRepository(
+                    repo_id="kernels-community/liger-kernels",
+                    layer_name="LigerRMSNorm",
+                    version=1,
+                ),
             },
             "xpu": {
                 Mode.INFERENCE: LayerRepository(
                     repo_id="kernels-community/rmsnorm",
                     layer_name="RMSNorm",
+                    version=1,
                 )
             },
             "mps": {
                 Mode.INFERENCE: LayerRepository(
                     repo_id="kernels-community/mlx_rmsnorm",
                     layer_name="RMSNorm",
+                    version=1,
                 )
             },
             "npu": {
-                Mode.INFERENCE: LayerRepository(
-                    repo_id="kernels-community/liger_kernels",
+                Mode.TRAINING: LayerRepository(
+                    repo_id="kernels-community/liger-kernels",
                     layer_name="LigerRMSNorm",
-                )
+                    version=1,
+                ),
+                Mode.INFERENCE: LayerRepository(
+                    repo_id="kernels-community/liger-kernels",
+                    layer_name="LigerRMSNorm",
+                    version=1,
+                ),
             },
-        },
-        "MLP": {
-            "cuda": LayerRepository(
-                repo_id="medmekk/triton-llama-mlp",
-                layer_name="TritonLlamaMLP",
-            )
         },
         "MegaBlocksMoeMLP": {
             "cuda": {
                 Mode.TRAINING: LayerRepository(
                     repo_id="kernels-community/megablocks",
                     layer_name="MegaBlocksMoeMLP",
+                    version=1,
                 ),
                 Mode.INFERENCE: LayerRepository(
                     repo_id="kernels-community/megablocks",
                     layer_name="MegaBlocksMoeMLP",
+                    version=1,
                 ),
             },
             "rocm": {
                 Mode.INFERENCE: LayerRepository(
                     repo_id="ahadnagy/megablocks",
                     layer_name="MegaBlocksMoeMLP",
+                    version=1,
                 )
             },
             "xpu": {
                 Mode.INFERENCE: LayerRepository(
                     repo_id="kernels-community/megablocks",
                     layer_name="MegaBlocksMoeMLP",
+                    version=1,
                 )
             },
             "cpu": {
                 Mode.INFERENCE: LayerRepository(
                     repo_id="kernels-community/megablocks",
                     layer_name="CPUMegaBlocksMoeMLP",
+                    version=1,
                 )
             },
         },
@@ -218,21 +248,26 @@ try:
 
     # Add function kernel mappings if FuncRepository is available
     if FuncRepository is not None:
-        _KERNEL_MAPPING["rotary_pos_emb"] = {
-            "xpu": {
-                Mode.INFERENCE: FuncRepository(
-                    repo_id="kernels-community/rotary", func_name="apply_rotary_transformers"
-                )
+        _FUNCTION_KERNEL_MAPPING = {
+            "rotary_pos_emb": {
+                "xpu": {
+                    Mode.INFERENCE: FuncRepository(
+                        repo_id="kernels-community/rotary", func_name="apply_rotary_transformers", version=1
+                    )
+                },
+                "cuda": FuncRepository(
+                    repo_id="kernels-community/rotary", func_name="apply_rotary_transformers", version=1
+                ),
             },
-            "cuda": {
-                Mode.TRAINING: FuncRepository(
-                    repo_id="kernels-community/rotary", func_name="apply_rotary_transformers"
-                ),
-                Mode.INFERENCE: FuncRepository(
-                    repo_id="kernels-community/rotary", func_name="apply_rotary_transformers"
-                ),
+            "ForCausalLMLoss": {
+                "cuda": {
+                    Mode.TRAINING | Mode.TORCH_COMPILE: FuncRepository(
+                        repo_id="kernels-community/liger-kernels", func_name="LigerForCausalLMLoss", version=1
+                    ),
+                },
             },
         }
+        _KERNEL_MAPPING = _KERNEL_MAPPING | _FUNCTION_KERNEL_MAPPING
 
     def has_key(d, key):
         return key in d or any(isinstance(v, dict) and has_key(v, key) for v in d.values())
