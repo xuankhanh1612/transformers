@@ -143,6 +143,12 @@ class GlmMoeDsaConfig(Glm4MoeLiteConfig):
     indexer_types: list[str] | None = None
     pretraining_tp = AttributeError()
     rope_interleave = AttributeError()
+    # ``layer_types`` drives cache-class dispatch (every layer is DSA, so each
+    # gets a ``DynamicIndexedLayer`` via ``LAYER_TYPE_CACHE_MAPPING``).
+    # ``indexer_types`` is orthogonal — it controls per-layer indexer behaviour
+    # (`"full"` = run the indexer, `"shared"` = reuse the previous layer's
+    # top-k, gating the per-layer Q/K compute on long-context decoding).
+    layer_types: list[str] | None = None
 
     def __post_init__(self, **kwargs):
         self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
@@ -151,7 +157,11 @@ class GlmMoeDsaConfig(Glm4MoeLiteConfig):
             self.mlp_layer_types = [
                 "sparse" if i >= 3 and i % moe_layer_freq == 0 else "dense" for i in range(self.num_hidden_layers)
             ]
-
+        # All layers use dynamic sparse attention (DSA indexer) — drives cache-class dispatch.
+        if self.layer_types is None:
+            self.layer_types = ["dynamic_sparse_attention"] * self.num_hidden_layers
+        # Per-layer indexer mode: `"full"` runs the indexer, `"shared"` reuses
+        # the previous layer's top-k. Pattern (e.g. `"FSSF..."`) overrides freq.
         if self.indexer_types is None:
             pattern = kwargs.get("index_topk_pattern")
             if pattern is not None:
@@ -179,10 +189,9 @@ class GlmMoeDsaIndexer(nn.Module):
     main MLA attention. RoPE uses the same interleaved pair layout as main MLA
     attention.
 
-    **Cache strategy**: The Indexer manages its own key cache (`_cached_keys`) separately
-    from the DynamicCache used by MLA attention, since DynamicCache is sized for exactly
-    `num_hidden_layers` attention layers. Keys are concatenated along the sequence dimension
-    during autoregressive decode.
+    **Cache strategy**: The indexer key cache is stored in the `DynamicIndexedLayer` (or the
+    `StaticIndexedLayer` for static caches) inside the shared cache, accessed via
+    `past_key_values.update_indexer()`.
     """
 
     def __init__(self, config: "GlmMoeDsaConfig", layer_idx: int):
@@ -207,8 +216,9 @@ class GlmMoeDsaIndexer(nn.Module):
         self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
         self.softmax_scale = self.head_dim**-0.5
 
-        # Indexer maintains its own key cache (not in DynamicCache, which is sized for attention layers only)
-        self.register_buffer("_cached_keys", None, persistent=False)
+        # Indexer key cache lives on the per-layer ``DynamicIndexedLayer`` (registered via
+        # ``LAYER_TYPE_CACHE_MAPPING["dynamic_sparse_attention"]``), not on the module —
+        # mirrors V4's pattern where compressor / indexer state hangs off the cache layer.
 
     @torch.no_grad()
     def forward(
@@ -217,7 +227,7 @@ class GlmMoeDsaIndexer(nn.Module):
         q_resid: torch.Tensor,  # [B, S, q_lora_rank]
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
-        use_cache: bool = False,
+        past_key_values: Cache | None = None,
     ) -> torch.LongTensor:
         """
         Computes top-k token indices for sparse attention (DSA).
@@ -235,7 +245,7 @@ class GlmMoeDsaIndexer(nn.Module):
             q_resid: Query residual from `q_a_layernorm(q_a_proj(x))`, shape `[B, S, q_lora_rank]`.
             position_embeddings: `(cos, sin)` from RotaryEmbedding.
             attention_mask: Causal mask, broadcastable to `[B, S, T]`.
-            use_cache: Whether to store/update the indexer's own key cache for autoregressive decode.
+            past_key_values: Cache object containing `DynamicIndexedLayer` for this layer.
 
         Returns:
             `torch.LongTensor`: Top-k token indices of shape `[B, S, topk]`.
@@ -256,33 +266,17 @@ class GlmMoeDsaIndexer(nn.Module):
         k_pe = apply_rotary_pos_emb(k_pe.unsqueeze(2), cos, sin, unsqueeze_dim=2).squeeze(2)  # [B, S, rope_D]
         k = torch.cat([k_pe, k_nope], dim=-1)  # [B, S, D]
 
-        # === Key cache (managed by the indexer, not DynamicCache) ===
-        # Reset cache on prefill (new prompt) to avoid stale keys / batch-size mismatch
-        if seq_len > 1:
-            self._cached_keys = None
-
-        if use_cache:
-            if self._cached_keys is not None:
-                k_cached = torch.cat([self._cached_keys, k], dim=1)  # [B, T, D]
-            else:
-                k_cached = k
-            self._cached_keys = k_cached
+        # === Key cache: stored on the per-layer ``DynamicIndexedLayer`` (not on the module), so it
+        # integrates with the shared cache and offloading/beam-search/crop bookkeeping. ===
+        if past_key_values is not None:
+            k_cached = past_key_values.update_indexer(k, self.layer_idx)
         else:
             k_cached = k
 
         # === Scoring ===
-        # Reference: weights = weights_proj(x.float()) * n_heads^(-0.5)
-        # Reference: weights = weights.unsqueeze(-1) * q_scale * softmax_scale
-        # Reference: index_score = fp8_index(q_fp8, weights, k_cache, k_scale_cache)
-        #
-        # In bf16 mode (no FP8), q_scale = 1. The fp8_index kernel computes:
-        #   score[b,s,t] = sum_h(weights[b,s,h] * dot(q[b,s,h,:], k[b,t,:]))
-        # where weights already absorbs n_heads^(-0.5) and softmax_scale.
-
-        # Don't force fp32 inputs here: the checkpoint stores `weights_proj.weight` in bf16.
-        # Use native dtype for matmul, then upcast the result for scoring stability.
+        # Reference: index_score = fp8_index(q_fp8, weights, k_cache, k_scale_cache). In bf16 mode the
+        # FP8 scale is 1, and `weights` already absorbs n_heads^(-0.5) and softmax_scale.
         weights = self.weights_proj(hidden_states).float() * (self.n_heads**-0.5)  # [B, S, H]
-
         # q·k^T per head: [B, S, H, D] @ [B, T, D]^T → [B, S, H, T]
         scores = torch.einsum("bshd,btd->bsht", q.float(), k_cached.float()) * self.softmax_scale
         scores = F.relu(scores)
@@ -294,6 +288,7 @@ class GlmMoeDsaIndexer(nn.Module):
 
         total_len = index_scores.shape[-1]
         topk = min(self.index_topk, total_len)
+        # diff with classic attention, sample don't project :wink:
         topk_indices = index_scores.topk(topk, dim=-1).indices  # [B, S, topk]
         return topk_indices
 
@@ -439,12 +434,14 @@ class GlmMoeDsaAttention(nn.Module):
                 if attention_mask is not None
                 else None
             )
+            # Pass the cache through (V4 pattern): the indexer reads / writes its key
+            # state on the layer's ``DynamicIndexedLayer``, not on a private buffer.
             topk_indices = self.indexer(
                 hidden_states,
                 q_resid,
                 position_embeddings,
                 indexer_mask,
-                use_cache=past_key_values is not None,
+                past_key_values=past_key_values,
             )  # [B, S, topk]
         else:
             topk_indices = prev_topk_indices  # [B, S, topk]
@@ -589,13 +586,19 @@ class GlmMoeDsaModel(Glm4MoeModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
-        causal_mask = create_causal_mask(
-            config=self.config,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            past_key_values=past_key_values,
-            position_ids=position_ids,
-        )
+        # All layers are causal at the mask level (DSA sparsity is applied inside the indexer). `generate`
+        # may pre-build a per-layer-pattern mask dict (because `config.layer_types` is populated for cache
+        # dispatch); in that case reuse the already-built `"dynamic_sparse_attention"` mask.
+        if isinstance(attention_mask, dict):
+            causal_mask = attention_mask["dynamic_sparse_attention"]
+        else:
+            causal_mask = create_causal_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+                position_ids=position_ids,
+            )
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)

@@ -120,6 +120,12 @@ class GlmMoeDsaConfig(PreTrainedConfig):
     index_head_dim: int = 128
     index_n_heads: int = 32
     indexer_types: list[str] | None = None
+    # ``layer_types`` drives cache-class dispatch (every layer is DSA, so each
+    # gets a ``DynamicIndexedLayer`` via ``LAYER_TYPE_CACHE_MAPPING``).
+    # ``indexer_types`` is orthogonal — it controls per-layer indexer behaviour
+    # (`"full"` = run the indexer, `"shared"` = reuse the previous layer's
+    # top-k, gating the per-layer Q/K compute on long-context decoding).
+    layer_types: list[str] | None = None
 
     def __post_init__(self, **kwargs):
         self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
@@ -128,7 +134,11 @@ class GlmMoeDsaConfig(PreTrainedConfig):
             self.mlp_layer_types = [
                 "sparse" if i >= 3 and i % moe_layer_freq == 0 else "dense" for i in range(self.num_hidden_layers)
             ]
-
+        # All layers use dynamic sparse attention (DSA indexer) — drives cache-class dispatch.
+        if self.layer_types is None:
+            self.layer_types = ["dynamic_sparse_attention"] * self.num_hidden_layers
+        # Per-layer indexer mode: `"full"` runs the indexer, `"shared"` reuses
+        # the previous layer's top-k. Pattern (e.g. `"FSSF..."`) overrides freq.
         if self.indexer_types is None:
             pattern = kwargs.get("index_topk_pattern")
             if pattern is not None:
