@@ -75,6 +75,9 @@ class ImageProcessingMixin(PushToHubMixin):
         kwargs.pop("processor_class", None)
         # Additional attributes without default values
         for key, value in kwargs.items():
+            if key.startswith("_"):
+                logger.warning(f"Ignoring private/protected attribute '{key}' from config.")
+                continue
             try:
                 setattr(self, key, value)
             except AttributeError as err:
