@@ -149,7 +149,7 @@ try:
             },
             "rocm": {
                 Mode.INFERENCE: LayerRepository(
-                    repo_id="ahadnagy/megablocks",
+                    repo_id="kernels-community/megablocks",
                     layer_name="MegaBlocksMoeMLP",
                 )
             },

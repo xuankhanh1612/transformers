@@ -126,6 +126,7 @@ from .utils.hub import DownloadKwargs, create_and_tag_model_card, get_checkpoint
 from .utils.import_utils import (
     is_flash_attn_greater_or_equal,
     is_huggingface_hub_greater_or_equal,
+    is_rocm_platform,
     is_sagemaker_mp_enabled,
     is_torch_cuda_available,
     is_tracing,
@@ -4634,6 +4635,12 @@ class PreTrainedModel(nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToH
             )
         from kernels import Device, Mode, kernelize
 
+        def resolve_kernel_device_type(torch_device_type: str) -> str:
+            """Map torch's device.type to the kernels library's device key (refines `"cuda"` → `"rocm"` on ROCm)."""
+            if torch_device_type == "cuda" and is_rocm_platform():
+                return "rocm"
+            return torch_device_type
+
         def attach_hidden_kernels(module):
             for name, fn in getattr(module, "_hidden_kernels", {}).items():
                 if name not in dict(module.named_children()):
@@ -4656,7 +4663,7 @@ class PreTrainedModel(nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToH
             self.apply(attach_hidden_kernels)
 
             mode = Mode.INFERENCE if not self.training else Mode.TRAINING if mode is None else mode
-            kernelize(self, device=Device(type=self.device.type), mode=mode)
+            kernelize(self, device=Device(type=resolve_kernel_device_type(self.device.type)), mode=mode)
             self._use_kernels = True
 
         finally:
