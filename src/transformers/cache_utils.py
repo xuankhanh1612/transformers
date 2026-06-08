@@ -300,12 +300,8 @@ class StaticLayer(CacheLayerMixin):
         devices, dtypes etc later on for each `update` (which could break the static dynamo addresses as well).
 
         If this is unwanted, one can call `early_initialization(...)` on the Cache directly, which will call this
-        function ahead-of-time (this is required for `torch.export` for example). Note that for `compile`, as we
-        internally don't compile the prefill, this is guaranteed to have been called already when compiling.
-        If compiling the prefill as well, e.g. calling `model.compile(...)` before `generate` with a static cache,
-        it is still supported in general, but without guarantees depending on the compilation options (e.g. cuda graphs,
-        i.e. `mode="reduce-overhead"` is known to fail). But it will in general work correctly, and prefill should
-        not be compiled anyway for performances!
+        function ahead-of-time (this is required for `torch.export` for example). It is also required whenever the
+        prefill itself ends up in a compiled region (with chunked prefill for instance).
         """
         self.dtype, self.device = key_states.dtype, key_states.device
         self.max_batch_size, self.num_heads = key_states.shape[:2]
@@ -1065,6 +1061,17 @@ class Cache:
             )
 
         for layer, layer_num_heads, layer_head_dim in zip(self.layers, num_heads, head_dim):
+            # Only attention layers use the `(num_heads, head_dim)` key/value layout and an `is_initialized` flag, so
+            # they are the only ones we can early-initialize here. Linear attention layers (mamba/conv/...) track their
+            # own conv/recurrent states, whose shapes (conv kernel size, SSM state size, ...) are not derivable from
+            # `(num_heads, head_dim)`, so there is no correct way to early-init them through this path: they are
+            # skipped and lazily initialize from the real states on their first update. (Consequence: under chunked
+            # prefill they may still trigger a recompile, since that lazy init then happens inside the compiled
+            # region.) Already-initialized layers are skipped too, so this is a no-op on a reused cache, which
+            # preserves the static tensor addresses across `compile` calls.
+            is_initialized = getattr(layer, "is_initialized", None)
+            if is_initialized is None or is_initialized:
+                continue
             # Note that the initialization needs all dimensions (except -2), as well as device and dtype, so we use
             # this fake tensor approach. It has size 0 on the -2 dimension, so it does not allocate any data (it only
             # creates an empty tensor with correct shape, dtype and device), which is very efficient and practical
@@ -1196,8 +1203,9 @@ class Cache:
     @property
     def max_cache_len(self) -> int:
         """Return the maximum cache length of the cache"""
-        values = [layer.max_cache_len for layer in self.layers]
-        return max(values)
+        # Linear attention layers have no `max_cache_len`; skip them so a hybrid cache reports its attention layers'.
+        values = [layer.max_cache_len for layer in self.layers if hasattr(layer, "max_cache_len")]
+        return max(values) if values else 0
 
     @property
     def is_compileable(self) -> bool:
@@ -1210,7 +1218,11 @@ class Cache:
     @property
     def is_initialized(self) -> bool:
         """Return whether the cache data is initialized"""
-        return len(self.layers) > 0 and all(layer.is_initialized for layer in self.layers)
+        # Layers without an `is_initialized` flag (e.g. linear attention layers, which track their own conv/recurrent
+        # states) don't use this lazy-init mechanism, so skip them; a hybrid cache then reflects its attention layers.
+        flags = [getattr(layer, "is_initialized", None) for layer in self.layers]
+        flags = [flag for flag in flags if flag is not None]
+        return len(flags) > 0 and all(flags)
 
     @property
     def is_sliding(self) -> list[bool]:
