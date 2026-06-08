@@ -184,6 +184,170 @@ class VJEPA2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     def test_feed_forward_chunking(self):
         pass
 
+    def test_config_2_1_defaults(self):
+        """Verify 2.1 config fields have correct defaults (backward-compatible with 2.0)."""
+        config = VJEPA2Config()
+        self.assertFalse(config.use_rope_interleave)
+        self.assertFalse(config.use_modality_embeddings)
+        self.assertFalse(config.interpolate_rope)
+        self.assertFalse(config.use_context_projection)
+        self.assertFalse(config.use_image_patch_embedder)
+        self.assertIsNone(config.teacher_embed_dim)
+        self.assertEqual(config.num_distillation_outputs, 1)
+        self.assertIsNone(config.hierarchical_layers)
+
+    def test_model_2_1_forward(self):
+        """Fast test: tiny 2.1 config forward pass with hierarchical output."""
+        config = VJEPA2Config(
+            crop_size=16,
+            frames_per_clip=2,
+            hidden_size=32,
+            num_attention_heads=2,
+            num_hidden_layers=4,
+            mlp_ratio=1.0,
+            pred_hidden_size=16,
+            pred_num_attention_heads=2,
+            pred_num_hidden_layers=2,
+            pred_num_mask_tokens=8,
+            use_rope_interleave=True,
+            use_modality_embeddings=True,
+            interpolate_rope=True,
+            use_context_projection=True,
+            use_image_patch_embedder=True,
+            teacher_embed_dim=64,
+            num_distillation_outputs=1,
+            hierarchical_layers=[0, 1, 2, 3],
+        )
+        model = VJEPA2Model(config).to(torch_device).eval()
+
+        pixel_values = torch.randn(1, 2, 3, 16, 16, device=torch_device)
+        with torch.no_grad():
+            outputs = model(pixel_values)
+        # last_hidden_state is the post-loop encoder sequence (dim hidden_size)
+        self.assertEqual(outputs.last_hidden_state.shape, (1, 1, 32))
+        # hierarchical_hidden_state holds the single distillation-normed output (dim hidden_size)
+        self.assertEqual(outputs.hierarchical_hidden_state.shape, (1, 1, 32))
+        # predictor target predictions; proj_output_dim = teacher_embed_dim = 64
+        # last_hidden_state holds targets only; context goes to context_predictions.
+        self.assertEqual(outputs.predictor_output.last_hidden_state.shape, (1, 1, 64))
+        self.assertEqual(outputs.predictor_output.context_predictions.shape, (1, 1, 64))
+
+    def test_model_2_1_multi_distillation(self):
+        """Fast test: 2.1 config with num_distillation_outputs=4 (multi-layer predictor embed)."""
+        config = VJEPA2Config(
+            crop_size=16,
+            frames_per_clip=2,
+            hidden_size=32,
+            num_attention_heads=2,
+            num_hidden_layers=4,
+            mlp_ratio=1.0,
+            pred_hidden_size=16,
+            pred_num_attention_heads=2,
+            pred_num_hidden_layers=2,
+            pred_num_mask_tokens=8,
+            use_rope_interleave=True,
+            use_modality_embeddings=True,
+            interpolate_rope=True,
+            use_context_projection=True,
+            use_image_patch_embedder=True,
+            num_distillation_outputs=4,
+            hierarchical_layers=[0, 1, 2, 3],
+        )
+        model = VJEPA2Model(config).to(torch_device).eval()
+
+        pixel_values = torch.randn(1, 2, 3, 16, 16, device=torch_device)
+        with torch.no_grad():
+            outputs = model(pixel_values)
+        # last_hidden_state is the post-loop encoder sequence (dim hidden_size)
+        self.assertEqual(outputs.last_hidden_state.shape, (1, 1, 32))
+        # hierarchical_hidden_state is the concatenated distillation-normed outputs
+        # (num_distillation_outputs(4) * hidden_size(32) = 128)
+        self.assertEqual(outputs.hierarchical_hidden_state.shape, (1, 1, 128))
+        # proj_output_dim = num_distillation_outputs(4) * hidden_size(32) = 128
+        # last_hidden_state holds targets only; context goes to context_predictions.
+        self.assertEqual(outputs.predictor_output.last_hidden_state.shape, (1, 1, 128))
+        self.assertEqual(outputs.predictor_output.context_predictions.shape, (1, 1, 128))
+
+    def test_output_hidden_states_and_attentions_plumbing(self):
+        """Verify output_hidden_states / output_attentions still populate tuples on the new
+        VJEPA2EncoderOutput / VJEPA2PredictorOutput dataclasses for both V-JEPA 2 and 2.1
+        configs. Catches breakage in the OutputRecorder plumbing introduced by the new
+        output dataclasses."""
+        common_kwargs = {
+            "crop_size": 16,
+            "frames_per_clip": 2,
+            "hidden_size": 32,
+            "num_attention_heads": 2,
+            "num_hidden_layers": 3,
+            "mlp_ratio": 1.0,
+            "pred_hidden_size": 16,
+            "pred_num_attention_heads": 2,
+            "pred_num_hidden_layers": 2,
+            "pred_num_mask_tokens": 8,
+        }
+        for label, config in [
+            ("v2", VJEPA2Config(**common_kwargs)),
+            (
+                "v2.1",
+                VJEPA2Config(
+                    use_rope_interleave=True,
+                    use_modality_embeddings=True,
+                    interpolate_rope=True,
+                    use_context_projection=True,
+                    use_image_patch_embedder=True,
+                    teacher_embed_dim=64,
+                    num_distillation_outputs=1,
+                    hierarchical_layers=[0, 1, 2],
+                    **common_kwargs,
+                ),
+            ),
+        ]:
+            with self.subTest(label):
+                # Use eager attention so the OutputRecorder can capture attention weights;
+                # sdpa does not expose them by design.
+                config._attn_implementation = "eager"
+                model = VJEPA2Model(config).to(torch_device).eval()
+                pixel_values = torch.randn(1, 2, 3, 16, 16, device=torch_device)
+                with torch.no_grad():
+                    outputs = model(pixel_values, output_hidden_states=True, output_attentions=True)
+                self.assertIsInstance(outputs.hidden_states, tuple)
+                self.assertIsInstance(outputs.attentions, tuple)
+                self.assertEqual(len(outputs.hidden_states), config.num_hidden_layers + 1)
+                self.assertEqual(len(outputs.attentions), config.num_hidden_layers)
+
+    def test_classification_head_with_hierarchical_distillation(self):
+        """Wiring-only smoke test: classification head must instantiate and forward without
+        error when num_distillation_outputs > 1. Does not validate feature quality — the
+        pooler consumes last_hidden_state (post-loop, unnormalized for 2.1), which is the
+        documented behavior per the review's "let users experiment" direction.
+        """
+        num_labels = 5
+        config = VJEPA2Config(
+            crop_size=16,
+            frames_per_clip=2,
+            hidden_size=32,
+            num_attention_heads=2,
+            num_hidden_layers=4,
+            mlp_ratio=1.0,
+            pred_hidden_size=16,
+            pred_num_attention_heads=2,
+            pred_num_hidden_layers=2,
+            pred_num_mask_tokens=8,
+            use_rope_interleave=True,
+            use_modality_embeddings=True,
+            interpolate_rope=True,
+            use_image_patch_embedder=True,
+            num_distillation_outputs=4,
+            hierarchical_layers=[0, 1, 2, 3],
+            num_labels=num_labels,
+        )
+        model = VJEPA2ForVideoClassification(config).to(torch_device).eval()
+
+        pixel_values = torch.randn(1, 2, 3, 16, 16, device=torch_device)
+        with torch.no_grad():
+            outputs = model(pixel_values)
+        self.assertEqual(outputs.logits.shape, (1, num_labels))
+
     @slow
     def test_model_from_pretrained(self):
         model = VJEPA2Model.from_pretrained(VJEPA_HF_MODEL)
@@ -314,6 +478,37 @@ class VJEPA2ModelIntegrationTest(unittest.TestCase):
         # verify the last hidden states
         expected_shape = torch.Size((1, num_masks, 1024))
         self.assertEqual(outputs.predictor_output.last_hidden_state.shape, expected_shape)
+
+    @slow
+    def test_inference_vjepa2_1_base(self):
+        """Smoke test: instantiate a 2.1-like config and run forward pass."""
+        config = VJEPA2Config(
+            crop_size=16,
+            frames_per_clip=2,
+            hidden_size=32,
+            num_attention_heads=2,
+            num_hidden_layers=4,
+            mlp_ratio=1.0,
+            pred_hidden_size=16,
+            pred_num_attention_heads=2,
+            pred_num_hidden_layers=2,
+            pred_num_mask_tokens=8,
+            use_rope_interleave=True,
+            use_modality_embeddings=True,
+            interpolate_rope=True,
+            use_context_projection=True,
+            use_image_patch_embedder=True,
+            teacher_embed_dim=64,
+            num_distillation_outputs=1,
+            hierarchical_layers=[0, 1, 2, 3],
+        )
+        model = VJEPA2Model(config).to(torch_device).eval()
+
+        pixel_values = torch.randn(1, 2, 3, 16, 16, device=torch_device)
+        with torch.no_grad():
+            outputs = model(pixel_values)
+        self.assertIsNotNone(outputs.last_hidden_state)
+        self.assertIsNotNone(outputs.predictor_output)
 
     @slow
     def test_video_classification(self):
